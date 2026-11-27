@@ -238,6 +238,86 @@ describe("reconcileAll", () => {
     mockCapturePane = async () => "";
   });
 
+  describe("native Claude: promoting an idle session from the pane", () => {
+    const freshPane = () =>
+      fakePane({ windowActivity: Math.floor(Date.now() / 1000) });
+
+    function setup(
+      overrides: Partial<MakeSessionOpts> = {},
+      state: PaneDetectionResult["state"] = "working",
+    ) {
+      mockDetectPaneState = async () => ({
+        state,
+        attentionType: null,
+        pendingTool: null,
+      });
+      return makeSession(sessionManager, {
+        status: "idle",
+        pid: 12345,
+        tmuxPane: "%1",
+        lastActivityAt: TWO_MINUTES_AGO,
+        ...overrides,
+      });
+    }
+
+    async function statusAfter(
+      id: string,
+      pane = freshPane(),
+      deps = makeDeps(sessionManager),
+    ) {
+      await reconcileAll(
+        deps,
+        makeSnapshot({ processes: [fakeProcess()], panes: [pane] }),
+      );
+      return sessionManager.getSession(id)!.status;
+    }
+
+    it("promotes to working when a live pane shows a spinner", async () => {
+      expect(await statusAfter(setup())).toBe("working");
+    });
+
+    it("stays working when an older idle marker is newer than the log", async () => {
+      const id = setup();
+      const marker = {
+        state: "idle",
+        state_timestamp: (Date.now() - 60_000) / 1000,
+      } as SessionPidMarker;
+      const deps = makeDeps(sessionManager, {
+        hookManager: {
+          getMarkerForSession: () => marker,
+          getMarkersByAgentAndPid: () => [],
+        },
+      });
+      expect(await statusAfter(id, freshPane(), deps)).toBe("working");
+    });
+
+    it("stays idle when the window stopped printing (leftover spinner)", async () => {
+      const stale = fakePane({
+        windowActivity: Math.floor(Date.now() / 1000) - 60,
+      });
+      expect(await statusAfter(setup(), stale)).toBe("idle");
+    });
+
+    it("stays idle when the pane capture fails", async () => {
+      const id = setup();
+      mockDetectPaneState = async () => null;
+      expect(await statusAfter(id)).toBe("idle");
+    });
+
+    it("stays idle when the pane shows no spinner", async () => {
+      expect(await statusAfter(setup({}, "active"))).toBe("idle");
+    });
+
+    it("stays idle right after the transcript reported the turn end", async () => {
+      const id = setup({ lastActivityAt: new Date().toISOString() });
+      expect(await statusAfter(id)).toBe("idle");
+    });
+
+    it("stays idle when the process is gone", async () => {
+      expect(await statusAfter(setup({ pid: 999 }))).toBe("idle");
+    });
+  });
+
   describe("native Claude: dead process", () => {
     it("resets to idle when process is dead", async () => {
       const id = makeSession(sessionManager, {

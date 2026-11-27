@@ -290,7 +290,7 @@ function cascadeInputs(
  *    `nativeLogSource` echoes the stored `waiting` back at the marker's own
  *    timestamp every tick, so it ties the marker instead of out-freshening
  *    it, and the tie resolves to the marker. `resolveNativeClaudeStates`
- *    only pane-checks sessions that are `working`, so this path is not
+ *    never pane-checks `waiting` sessions, so this path is not
  *    covered there either. The row then sits at `waiting` until the next
  *    real turn, refusing every handoff (issue #117).
  *
@@ -597,6 +597,29 @@ function detectToolExecution(
   }
 }
 
+/** A running spinner redraws about every second; allow for scan jitter. */
+const LIVE_PANE_WINDOW_MS = 10_000;
+
+/**
+ * Whether an idle session's pane is worth capturing for a spinner. The
+ * transcript must be quiet, so a just-finished turn is not revived by a screen
+ * that has not repainted yet. The window must have printed recently, so a
+ * spinner line frozen on screen cannot pin a finished session at "working",
+ * and quiet idle sessions cost no capture.
+ */
+function isPanePromotionCandidate(
+  session: Session,
+  pane: TmuxPane,
+  now: number,
+): boolean {
+  if (session.subagents.length > 0) return false;
+  if (pane.windowActivity === null) return false;
+  if (now - pane.windowActivity * 1000 > LIVE_PANE_WINDOW_MS) return false;
+  if (!session.lastActivityAt) return true;
+  const lastActivityMs = new Date(session.lastActivityAt).getTime();
+  return now - lastActivityMs > PANE_IDLE_THRESHOLD_MS;
+}
+
 /**
  * Resolve native-tracked Claude sessions using PID liveness + log activity checks.
  *
@@ -639,6 +662,11 @@ function detectToolExecution(
  * such veto (see `reconcilePaneTrackedClaudeSession`).
  *
  * Dead process -> idle. No PID -> mtime safety net.
+ *
+ * Idle sessions are promoted back to "working" when the pane proves a turn is
+ * running (see `isPanePromotionCandidate`). The transcript can stay silent, or
+ * even report a turn end, while Claude still shows its spinner: a daemon
+ * restart during a long tool call, or a wait on background work.
  */
 async function resolveNativeClaudeStates(
   deps: ReconcilerDeps,
@@ -658,11 +686,27 @@ async function resolveNativeClaudeStates(
     toolInFlight: boolean;
   }> = [];
 
+  const idlePaneSessions: Array<{ id: string; pane: TmuxPane }> = [];
+
   for (const session of deps.sessionManager.getSessions()) {
     if (session.agentType !== "claude") continue;
     if (session.trackingMode !== "native") continue;
-    if (session.status === "idle") continue;
     if (deps.watcher.isRecentlyProcessed(session.id)) continue;
+
+    if (session.status === "idle") {
+      const pane = session.tmuxPane
+        ? paneById.get(session.tmuxPane)
+        : undefined;
+      if (
+        pane &&
+        session.pid != null &&
+        alivePids.has(session.pid) &&
+        isPanePromotionCandidate(session, pane, now)
+      ) {
+        idlePaneSessions.push({ id: session.id, pane });
+      }
+      continue;
+    }
 
     let isProcessAlive: boolean | null;
     if (session.pid != null) {
@@ -724,6 +768,22 @@ async function resolveNativeClaudeStates(
       toolInFlight: session.pendingTool !== null,
     });
   }
+
+  await Promise.all(
+    idlePaneSessions.map(async ({ id, pane }) => {
+      // Null is "no verdict" (the capture failed): leave the row as it is.
+      const detection = await detectPaneState(pane.paneId, pane);
+      if (detection?.state !== "working") return;
+      deps.sessionManager.updateSession(id, {
+        status: "working",
+        attentionType: null,
+        pendingTool: null,
+        // Without this, an idle hook marker newer than the transcript would
+        // win the cascade later in this tick and undo the promotion.
+        lastActivityAt: new Date(now).toISOString(),
+      });
+    }),
+  );
 
   if (stalePaneSessions.length === 0) {
     return;
